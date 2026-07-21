@@ -1,32 +1,41 @@
 # DOL Mod Protection Tools
 
-秋枫白桦框架配套的 DOL 模组保护工具。
+秋枫白桦框架配套的 DOL 模组加密工具。
 
-本工具需要搭配 [SCML-DOL-maplebirchFramework 秋枫白桦框架](https://github.com/MaplebirchLeaf/SCML-DOL-maplebirchframework) 使用。
+本工具需要搭配 [秋枫白桦框架](https://github.com/MaplebirchLeaf/SCML-DOL-maplebirchFramework) 使用。
 
 ## 工具
 
 发布包包含：
 
-- `[DMPT]-keygen.exe`：生成公私密钥和 `auth.json`。
-- `[DMPT]-credential.exe`：使用私钥签发授权凭证。
-- `[DMPT]-modpack.exe`：为模组 `.zip` 注入校验脚本，并转换为 `.modpack`。
+- `[DMPT]-keygen.exe`：生成公私钥和 `auth.json`。
+- `[DMPT]-credential.exe`：读取 `keys.json`，使用私钥签发授权凭证。
+- `[DMPT]-modpack.exe`：将模组 `.zip` 转换为加密壳 `.modpack`。
 
-## 使用
+## 工作流程
 
 1. 双击 `[DMPT]-keygen.exe`，生成 `keys.json` 和 `auth.json`。
-2. 双击 `[DMPT]-credential.exe`，用私钥生成授权凭证。
-3. 将模组 `.zip` 拖到 `[DMPT]-modpack.exe` 上，生成 `.modpack`。
+2. 双击 `[DMPT]-credential.exe`，读取 `keys.json` 生成授权凭证。
+3. 将 `auth.json` 放入原始模组 zip 根目录，或在转换时通过参数提供。
+4. 将模组 `.zip` 拖到 `[DMPT]-modpack.exe` 上，按命令行提示选择加密模式，生成加密后的 `.modpack`。
 
-模组名始终读取 zip 内的 `boot.json.name`，中文名称会原样使用。
+拖拽转换时可以直接在命令行里选择是否启用无凭证密码模式、是否指定固定 payload 密码，以及自动生成凭证时使用日刷新或月刷新。也可以在命令行转换时使用 `--no-credential-password` 启用无凭证密码模式。该模式仍会加密 payload，但加密密码会写入 earlyload 解密器，不再要求转换时提供带 `password` 的凭证。可通过 `--encryption-password` 指定固定 payload 密码；未指定时会随机生成。
 
-发布包不包含源代码。
+转换后的 `.modpack` 是一个壳模组：
 
-凭证只能由私钥签发，不能从凭证反推出私钥。
+- 壳包根目录只包含假的 `boot.json`、earlyload 解密器和若干 `.crypt` 分片。
+- 原始 `boot.json`、`auth.json`、脚本、资源等都会进入加密 payload。
+- 凭证模式下，玩家首次加载时输入授权凭证，框架验证通过后解密真实模组；无凭证模式下，earlyload 解密器会直接用内嵌密码解密。解密后的真实模组都会通过 ModLoader 懒加载接口注入。
+- 凭证验证失败或关闭弹窗时，框架会禁用该加密模组。
+
+模组名始终读取 zip 内的 `boot.json.name`。
+发布包不包含源代码。凭证只能由私钥签发，不能从凭证反推出私钥。
 
 ## auth.json
 
-`auth.json` 放进模组 zip 后会被框架读取，用于验证玩家输入的授权凭证。完整配置结构如下：
+`auth.json` 用于声明加密模组的公钥和凭证校验信息。转换后它会被放入加密 payload，不会直接暴露在壳包根目录。签发凭证不需要读取 `auth.json`，`[DMPT]-credential.exe` 会从 `keys.json` 读取私钥、模组名和授权 key。
+
+完整示例：
 
 ```json
 {
@@ -35,12 +44,13 @@
   "name": "My Mod",
   "publicKey": "BASE64_SPKI_PUBLIC_KEY",
   "prompt": {
-    "title": "授权验证",
-    "label": "请输入 My Mod 的授权凭证",
-    "placeholder": "maplebirch-auth.<payload>.<signature>",
-    "hint": "请粘贴作者提供的完整授权凭证。"
+    "title": "模组加密",
+    "label": "My Mod 凭证",
+    "placeholder": "输入凭证",
+    "hint": "请输入作者提供的授权凭证。"
   },
   "date": {
+    "period": "day",
     "timezone": "Asia/Hong_Kong",
     "graceDays": 0
   }
@@ -49,25 +59,40 @@
 
 字段说明：
 
-- `key`：必填。授权 key，必须和签发凭证时的 `key` 完全一致。
-- `subject`：可选。凭证绑定对象；未填写时使用模组名。签发凭证时的 `subject` 必须与这里一致。
-- `name`：可选。显示给用户看的模组名称；未设置 `subject` 时也可作为签发工具读取的默认模组名。
-- `publicKey`：必填。公钥，可以是 `[DMPT]-keygen.exe` 生成的 SPKI Base64 字符串，也可以是 WebCrypto JWK 对象。
-- `prompt.title`：可选。授权弹窗标题。
-- `prompt.label`：可选。授权弹窗输入框上方文案。
-- `prompt.placeholder`：可选。输入框占位文案。
-- `prompt.hint`：可选。授权弹窗提示文案。
-- `date.timezone`：可选。日期凭证使用的时区，默认 `UTC`。如果凭证包含 `date`，工具会按这个时区比较当天日期。
-- `date.graceDays`：可选。日期宽限天数，默认 `0`。例如设为 `1` 时，昨天、今天、明天的日期凭证都可通过。
+| 字段 | 必填 | 说明 |
+| :--- | :--- | :--- |
+| `key` | 是 | 凭证标识，必须和签发凭证时的 `key` 一致。 |
+| `publicKey` | 是 | 用于校验凭证签名的公钥，支持 SPKI Base64 字符串或 WebCrypto JWK 对象。 |
+| `subject` | 否 | 凭证绑定对象，默认使用 `boot.json.name`。签发凭证时的 `subject` 必须与这里一致。 |
+| `name` | 否 | 弹窗中显示的模组名称。 |
+| `prompt.title` | 否 | 弹窗标题。 |
+| `prompt.label` | 否 | 输入框上方文案。 |
+| `prompt.placeholder` | 否 | 输入框占位文案。 |
+| `prompt.hint` | 否 | 弹窗提示文案。 |
+| `date.period` | 否 | 凭证刷新周期：`day` 为日凭证，`month` 为月凭证；默认 `day`。 |
+| `date.timezone` | 否 | 日期凭证使用的时区，默认 `UTC`。 |
+| `date.graceDays` | 否 | 日期宽限天数，默认 `0`。 |
 
-最小配置如下：
+最小配置：
 
 ```json
 {
   "key": "main",
-  "name": "My Mod",
   "publicKey": "BASE64_SPKI_PUBLIC_KEY"
 }
 ```
 
-如果启用了 `date` 配置，凭证必须包含 `date` 字段；如果凭证包含 `expiresAt`，过期后会拒绝解锁。
+如果启用了 `date` 配置，凭证必须包含 `date` 字段。日凭证格式为 `YYYY-MM-DD`，月凭证格式为 `YYYY-MM`。若凭证包含 `expiresAt`，过期后会被拒绝。
+
+生成时可选择刷新周期：
+
+```powershell
+bun run keygen --out keys.json --auth-out auth.json --credential-period month --timezone Asia/Hong_Kong
+bun run credential issue --keys keys.json
+```
+
+`credential` 会默认沿用 `keys.json` 中的刷新周期和时区，也可使用 `--credential-period day|month` 和 `--timezone` 临时覆盖。
+
+## 说明
+
+加密壳用于减少模组内容被直接查看的可能性，但它不能提供绝对保护。框架和前端运行环境都是玩家可访问的，真正敏感的私钥必须只保存在作者本地，不要放进模组或发布包。
