@@ -1,5 +1,4 @@
 {
-  "twee3LanguageTools.storyformat.current": "sugarcube-2",
   "oxc.fmt.configPath": ".oxfmtrc.json",
   "editor.defaultFormatter": "oxc.oxc-vscode",
   "editor.formatOnSave": true,
@@ -14,6 +13,5 @@
   "[typescript]": {
     "editor.defaultFormatter": "oxc.oxc-vscode",
     "editor.formatOnSave": true
-  },
-  "go.toolsEnvVars": {}
+  }
 }

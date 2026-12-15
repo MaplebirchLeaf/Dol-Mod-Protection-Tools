@@ -30,8 +30,6 @@ export interface AuthConfig {
 
 export interface CredentialParts {
   payload: AuthPayload;
-  payloadPart: string;
-  signaturePart: string;
   valid?: boolean;
 }
 
@@ -53,27 +51,19 @@ export async function generateKeyPair(): Promise<{
 export async function signCredential(payload: AuthPayload, privateKeyInput: JsonWebKey | string): Promise<string> {
   const privateKey =
     typeof privateKeyInput === 'string'
-      ? await crypto.subtle.importKey('pkcs8', decodeBase64(privateKeyInput), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
+      ? await crypto.subtle.importKey('pkcs8', Buffer.from(privateKeyInput, 'base64'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
       : await crypto.subtle.importKey('jwk', privateKeyInput, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
 
-  const normalizedPayload: AuthPayload = {
-    subject: payload.subject,
-    key: payload.key,
-    password: payload.password
-  };
-
-  if (payload.date) normalizedPayload.date = payload.date;
-  if (payload.expiresAt !== undefined) normalizedPayload.expiresAt = payload.expiresAt;
-  const payloadBytes = new TextEncoder().encode(JSON.stringify(normalizedPayload));
-  const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, toArrayBuffer(payloadBytes)));
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, payloadBytes));
   return `${TOKEN_PREFIX}.${encodeBase64Url(payloadBytes)}.${encodeBase64Url(signature)}`;
 }
 
 export async function parseCredential(credential: string, publicKeyInput?: JsonWebKey | string): Promise<CredentialParts> {
   const [prefix, payloadPart, signaturePart, extraPart] = credential.trim().split('.');
   if (extraPart !== undefined || prefix !== TOKEN_PREFIX || !payloadPart || !signaturePart) throw new Error(`凭证格式无效，应为 ${TOKEN_PREFIX}.<payload>.<signature>`);
-  const payloadBytes = decodeBase64Url(payloadPart);
-  const signatureBytes = decodeBase64Url(signaturePart);
+  const payloadBytes = Buffer.from(payloadPart, 'base64url');
+  const signatureBytes = Buffer.from(signaturePart, 'base64url');
   let payload: AuthPayload;
 
   try {
@@ -103,19 +93,15 @@ export async function parseCredential(credential: string, publicKeyInput?: JsonW
     throw new Error('凭证 payload 格式无效');
   }
 
-  const result: CredentialParts = {
-    payload,
-    payloadPart,
-    signaturePart
-  };
+  const result: CredentialParts = { payload };
 
   if (publicKeyInput) {
     const publicKey =
       typeof publicKeyInput === 'string'
-        ? await crypto.subtle.importKey('spki', decodeBase64(publicKeyInput), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
+        ? await crypto.subtle.importKey('spki', Buffer.from(publicKeyInput, 'base64'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
         : await crypto.subtle.importKey('jwk', publicKeyInput, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
 
-    result.valid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey, toArrayBuffer(signatureBytes), toArrayBuffer(payloadBytes));
+    result.valid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey, signatureBytes, payloadBytes);
   }
 
   return result;
@@ -157,45 +143,22 @@ export async function readKeyFile(path: string): Promise<JsonWebKey | string> {
 
 interface KeyFile {
   publicKey?: JsonWebKey;
-  privateKey?: JsonWebKey;
   publicKeySpki?: string;
-  privateKeyPkcs8?: string;
-}
-
-export async function readPrivateKeyFile(path: string): Promise<JsonWebKey | string> {
-  const value = await readKeyFile(path);
-  if (typeof value === 'string') return value;
-  const file = value as KeyFile;
-  return file.privateKey || file.privateKeyPkcs8 || value;
 }
 
 export async function readPublicKeyFile(path: string): Promise<JsonWebKey | string> {
   const value = await readKeyFile(path);
   if (typeof value === 'string') return value;
   const file = value as KeyFile;
-  return file.publicKey || file.publicKeySpki || value;
+  const key = file.publicKey || file.publicKeySpki || value;
+  if (typeof key !== 'string' && key.d) throw new Error('请提供公钥，不能使用私钥。');
+  return key;
 }
 
 export function encodeBase64(value: Uint8Array): string {
   return Buffer.from(value).toString('base64');
 }
 
-export function decodeBase64(value: string): ArrayBuffer {
-  const padded = value.padEnd(Math.ceil(value.length / 4) * 4, '=');
-  const buffer = Buffer.from(padded, 'base64');
-  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-}
-
-export function encodeBase64Url(value: Uint8Array): string {
-  return encodeBase64(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-export function decodeBase64Url(value: string): Uint8Array {
-  return new Uint8Array(decodeBase64(value.replace(/-/g, '+').replace(/_/g, '/')));
-}
-
-function toArrayBuffer(value: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(value.byteLength);
-  new Uint8Array(buffer).set(value);
-  return buffer;
+function encodeBase64Url(value: Uint8Array): string {
+  return Buffer.from(value).toString('base64url');
 }
