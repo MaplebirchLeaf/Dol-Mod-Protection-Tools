@@ -1,468 +1,178 @@
-// ./src/inject.ts
-
 import AdmZip from 'adm-zip';
-import { credentialDate, generateKeyPair, parseCredential, randomPassword, readPublicKeyFile, signCredential, type AuthConfig, type CredentialPeriod } from './crypto';
-import { updateZipFile } from './modpack';
+import { Credentials, type KeyOptions } from './credential';
+import { encodeBase64, parseCredential, randomPassword, readPublicKeyFile, type AuthConfig } from './crypto';
+import { ModPack } from './modpack';
 
-export interface InjectOptions {
+export interface InjectOptions extends KeyOptions {
   input: string;
   credential?: string;
+  keys?: string;
   encryptionPassword?: string;
   noCredentialPassword?: boolean;
   auth?: string;
   authFile?: string;
   publicKey?: string;
-  key?: string;
-  subject?: string;
-  name?: string;
   injectFile?: string;
   autoAuth?: boolean;
-  credentialPeriod?: CredentialPeriod;
-  timezone?: string;
   maplebirchVersion?: string;
   chunkSize?: number;
 }
 
-export interface InjectResult {
-  modName: string;
-  patchedZip: Buffer;
-  generated?: {
-    keysFileName: string;
-    credentialFileName?: string;
-    keys: Awaited<ReturnType<typeof generateKeyPair>>;
-    credential?: string;
-  };
-  report: {
-    changedFiles: string[];
-    boot: {
-      scriptFileListEarlyloadAdded: string;
-      addonAuthPatched: boolean;
-      dependenceInfoPatched: boolean;
-    };
-    auth: {
-      found: boolean;
-      file?: string;
-      generated: boolean;
-    };
-  };
-}
-
-type LoaderPrompt = NonNullable<AuthConfig['prompt']> & {
+interface Boot {
   name: string;
-};
-
-interface EncryptedPayload {
-  salt: Uint8Array;
-  iv: Uint8Array;
-  iterations: number;
-  ciphertext: Buffer;
+  version: string;
+  nickName?: unknown;
+  alias?: string[];
+  dependenceInfo?: { modName: string; version: string }[];
+  addonPlugin?: { modName: string; addonName: string; params?: { auth?: { file?: string } } }[];
 }
 
-export async function injectZip(options: InjectOptions): Promise<InjectResult> {
-  const zipBuffer = Buffer.from(await Bun.file(options.input).arrayBuffer());
-  const zip = new AdmZip(zipBuffer);
-  const bootEntry = zip.getEntry('boot.json');
-  if (!bootEntry) throw new Error('zip 根目录缺少 boot.json');
+export class Protection {
+  static async pack(options: InjectOptions) {
+    const source = Buffer.from(await Bun.file(options.input).arrayBuffer());
+    const zip = new AdmZip(source);
+    if (!zip.getEntry('boot.json')) throw new Error('ZIP 根目录缺少 boot.json。');
+    const boot: Boot = JSON.parse(zip.readAsText('boot.json'));
+    if (!boot.name || typeof boot.name !== 'string') throw new Error('请检查 ZIP 根目录的 boot.json 和 name 字段。');
+    const addon = boot.addonPlugin?.find(item => item.modName === 'maplebirch' && item.addonName === 'maplebirchAddon');
+    const authFile = (options.authFile || addon?.params?.auth?.file || 'auth.json').replace(/\\/g, '/');
+    const loader = options.injectFile || 'maplebirch-auth-loader.js';
+    if ([authFile, loader].includes('boot.json')) throw new Error('配置和加载脚本不能覆盖 boot.json。');
 
-  const boot = JSON.parse(bootEntry.getData().toString('utf8')) as any;
-  const modName = readBootModName(boot);
-  const injectFile = options.injectFile || 'maplebirch-auth-loader.js';
-  const authFile = options.authFile || readBootAuthFile(boot) || 'auth.json';
-  const loadedAuthConfig = await loadAuthConfig(options, zip, authFile, modName);
-  const generated = loadedAuthConfig
-    ? undefined
-    : options.autoAuth
-      ? await createGeneratedAuth(modName, options.key || 'main', !options.noCredentialPassword, options.credentialPeriod, options.timezone || 'UTC')
-      : undefined;
-  const authConfig = loadedAuthConfig || generated?.authConfig;
+    const size = options.chunkSize ?? 768 * 1024;
+    if (!Number.isSafeInteger(size) || size < 64 * 1024) throw new Error('分片大小必须是至少 65536 的整数字节数。');
+    const { auth, password, generated } = await this.authorize(options, zip, authFile, boot.name);
+    const update = auth && (options.auth || !zip.getEntry(authFile));
+    if (update) zip.addFile(authFile, Buffer.from(`${JSON.stringify(auth, null, 2)}\n`));
+    const encrypted = await this.encrypt(auth, update ? zip.toBuffer() : source, password);
 
-  if (!authConfig) throw new Error('缺少 auth.json。请提供 --auth，或使用 --auto-auth 自动生成。');
+    const prefix = boot.name.replace(/[<>:"/\\|?*\s]+/g, '_');
+    const files = new Map<string, Buffer>();
+    for (let offset = 0; offset < encrypted.data.length; offset += size) {
+      const path = `${prefix}.${String(files.size).padStart(3, '0')}.crypt`;
+      files.set(path, encrypted.data.subarray(offset, offset + size));
+    }
+    if (files.has(loader)) throw new Error('加载脚本与加密分片重名。');
+    const chunks = [...files.keys()];
+    const dependenceInfo = boot.dependenceInfo || [];
+    const version = options.maplebirchVersion || '>=3.0.0';
+    const existing = dependenceInfo.find(dep => dep.modName.toLowerCase() === 'maplebirch');
+    const patched = !existing?.version;
+    if (existing) existing.version ||= version;
+    else dependenceInfo.push({ modName: 'maplebirch', version });
 
-  const subject = authConfig.subject || modName;
-  let password: string;
-  if (options.noCredentialPassword) {
-    password = options.encryptionPassword || randomPassword();
-  } else {
-    const credential = options.credential || generated?.credential;
-    if (!credential) throw new Error('缺少凭证。加密转换需要凭证中的 password 作为加密密码。');
-    const parsed = await parseCredential(credential, authConfig.publicKey);
-    if (parsed.valid === false) throw new Error('凭证签名无效');
-    if (parsed.payload.subject !== subject || parsed.payload.key !== authConfig.key) throw new Error('凭证与 auth.json 不匹配');
-    password = parsed.payload.password;
+    const shell = {
+      name: boot.name,
+      version: boot.version,
+      nickName: boot.nickName,
+      alias: boot.alias,
+      styleFileList: [],
+      scriptFileList: [],
+      tweeFileList: [],
+      imgFileList: [],
+      additionFile: [],
+      scriptFileList_earlyload: [loader],
+      additionBinaryFile: chunks,
+      dependenceInfo
+    };
+    const prompt = { ...auth?.prompt, name: auth?.name || boot.name };
+    files.set(loader, Buffer.from(this.loader(boot.name, chunks, prompt, encrypted, options.noCredentialPassword ? password : undefined)));
+    files.set('boot.json', Buffer.from(`${JSON.stringify(shell, null, 2)}\n`));
+    const report = {
+      changedFiles: ['boot.json', loader, ...chunks],
+      boot: { scriptFileListEarlyloadAdded: loader, addonAuthPatched: false, dependenceInfoPatched: patched },
+      auth: { found: Boolean(auth), file: auth && authFile, generated: Boolean(generated) }
+    };
+    return { pack: new ModPack(boot.name, files), generated, report };
   }
 
-  const maplebirchVersion = options.maplebirchVersion || '>=3.0.0';
-  const realZip = updateZipFile(zipBuffer, new Map([[authFile, `${JSON.stringify(authConfig, null, 2)}\n`]]));
-
-  const encryptedPayload = await encryptProtectedPayload(authConfig, realZip, password);
-  const chunkSize = Math.max(64 * 1024, Math.floor(options.chunkSize || 768 * 1024));
-  const chunkPrefix = safeFileName(modName);
-
-  const chunks = splitBuffer(encryptedPayload.ciphertext, chunkSize).map((chunk, index) => ({
-    path: `${chunkPrefix}.${String(index).padStart(3, '0')}.crypt`,
-    chunk
-  }));
-
-  const chunkFiles = chunks.map(chunk => chunk.path);
-  const shellBoot = createShellBoot(boot, modName, injectFile, chunkFiles, maplebirchVersion);
-
-  const prompt: LoaderPrompt = {
-    ...authConfig.prompt,
-    name: authConfig.name || modName
-  };
-
-  const shellZip = new AdmZip();
-  for (const chunk of chunks) shellZip.addFile(chunk.path, chunk.chunk);
-
-  shellZip.addFile(injectFile, Buffer.from(buildInjectScript(modName, injectFile, encryptedPayload, chunkFiles, prompt, options.noCredentialPassword ? password : undefined), 'utf8'));
-
-  shellZip.addFile('boot.json', Buffer.from(`${JSON.stringify(shellBoot, null, 2)}\n`, 'utf8'));
-
-  return {
-    modName,
-    patchedZip: shellZip.toBuffer(),
-    generated: generated
-      ? {
-          keysFileName: `${modName}.keys.json`,
-          credentialFileName: generated.credential ? `${modName}.credential.txt` : undefined,
-          keys: generated.keys,
-          credential: generated.credential
-        }
-      : undefined,
-    report: {
-      changedFiles: ['boot.json', injectFile, ...chunkFiles],
-      boot: {
-        scriptFileListEarlyloadAdded: injectFile,
-        addonAuthPatched: false,
-        dependenceInfoPatched: true
-      },
-      auth: {
-        found: true,
-        file: authFile,
-        generated: Boolean(generated)
-      }
+  private static async authorize(options: InjectOptions, zip: AdmZip, authFile: string, name: string) {
+    const embedded = options.noCredentialPassword;
+    if (options.encryptionPassword && !embedded) throw new Error('指定内嵌密码需同时使用 --no-credential-password。');
+    let auth = await this.readAuth(options, zip, authFile, name);
+    let credential = options.credential;
+    if (options.keys) {
+      if (credential || embedded || options.autoAuth) throw new Error('沿用作者密钥时不能同时指定其他授权模式。');
+      const keys = await Credentials.read(options.keys);
+      if (!auth && (keys.subject || keys.name) !== (options.subject || name)) throw new Error('密钥与模组名称不匹配。自定义标识请通过 --subject 指定。');
+      auth ??= Credentials.config(keys);
+      credential = await Credentials.issue(keys);
     }
-  };
-}
+    if (embedded) {
+      if (options.credential) throw new Error('内嵌密码模式不能同时使用凭证。');
+      return { auth, password: options.encryptionPassword || randomPassword() };
+    }
+    if (auth) {
+      if (!credential) throw new Error('已找到授权配置，请提供对应的凭证文件。');
+      const { valid, payload } = await parseCredential(credential, auth.publicKey);
+      if (!valid) throw new Error('凭证签名无效。');
+      if (payload.subject !== (auth.subject || name) || payload.key !== auth.key) throw new Error('凭证与授权配置不匹配。');
+      return { auth, password: payload.password };
+    }
 
-function readBootModName(boot: any): string {
-  if (typeof boot?.name !== 'string' || !boot.name) throw new Error('boot.json 缺少有效的 name 字段');
-  return boot.name;
-}
+    if (!options.autoAuth || credential) throw new Error('缺少授权配置。请提供 --auth 或使用 --auto-auth 新建。');
+    const bundle = await Credentials.create({ ...options, name: options.name || name, subject: options.subject || name });
+    const generated = { keys: bundle.keys, credential: await Credentials.issue(bundle.keys) };
+    return { auth: bundle.auth, password: bundle.keys.password, generated };
+  }
 
-function readBootAuthFile(boot: any): string | undefined {
-  const addon = Array.isArray(boot.addonPlugin) ? boot.addonPlugin.find((item: any) => item?.modName === 'maplebirch' && item?.addonName === 'maplebirchAddon') : undefined;
+  private static async readAuth(options: InjectOptions, zip: AdmZip, file: string, name: string): Promise<AuthConfig | undefined> {
+    if (options.auth || zip.getEntry(file)) {
+      const raw = options.auth ? await Bun.file(options.auth).text() : zip.readAsText(file);
+      const auth = JSON.parse(raw);
+      if (!auth.key || !auth.publicKey || auth.privateKey || auth.privateKeyPkcs8 || auth.password || auth.publicKey.d) throw new Error('请使用仅含公开验证信息的 auth.json，不能打包私钥或密码。');
+      return auth;
+    }
+    if (!options.publicKey) return;
+    if (!options.key) throw new Error('使用 --public-key 时请同时指定 --key。');
+    return { key: options.key, subject: options.subject || name, name: options.name, publicKey: await readPublicKeyFile(options.publicKey) };
+  }
 
-  const auth = addon?.params?.auth;
-  return auth && typeof auth === 'object' && !Array.isArray(auth) && typeof auth.file === 'string' && auth.file.trim() ? auth.file.trim().replace(/\\/g, '/') : undefined;
-}
+  private static async encrypt(auth: AuthConfig | undefined, zip: Buffer, password: string) {
+    const iterations = 210000;
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const header = Buffer.from(JSON.stringify(auth ?? null));
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(header.length);
+    const material = await crypto.subtle.importKey('raw', Buffer.from(password), 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+    const data = Buffer.from(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, Buffer.concat([length, header, zip])));
+    return { salt: encodeBase64(salt), iv: encodeBase64(iv), iterations, data };
+  }
 
-async function loadAuthConfig(options: InjectOptions, zip: AdmZip, authFile: string, modName: string): Promise<AuthConfig | undefined> {
-  if (options.auth) return JSON.parse(await Bun.file(options.auth).text()) as AuthConfig;
-  const authEntry = zip.getEntry(authFile);
-  if (authEntry) return JSON.parse(authEntry.getData().toString('utf8')) as AuthConfig;
-  if (!options.publicKey && !options.key) return undefined;
-  if (!options.publicKey || !options.key) throw new Error('未提供 auth.json 时，--public-key 和 --key 必须同时使用');
-
-  return {
-    key: options.key,
-    subject: options.subject || modName,
-    name: options.name,
-    publicKey: await readPublicKeyFile(options.publicKey)
-  };
-}
-
-async function createGeneratedAuth(modName: string, key: string, issueCredential: boolean, credentialPeriod?: CredentialPeriod, timezone = 'UTC') {
-  const keys = await generateKeyPair();
-  const password = randomPassword();
-  const authConfig: AuthConfig = {
-    key,
-    subject: modName,
-    name: modName,
-    publicKey: keys.publicKeySpki,
-    date: credentialPeriod
-      ? {
-          period: credentialPeriod,
-          timezone
-        }
-      : undefined
-  };
-  const credential = issueCredential
-    ? await signCredential(
-        {
-          subject: modName,
-          key,
-          password,
-          date: credentialPeriod ? credentialDate(timezone, credentialPeriod) : undefined
-        },
-        keys.privateKey
-      )
-    : undefined;
-  return {
-    keys: {
-      ...keys,
-      subject: modName,
-      key,
-      name: modName,
-      password,
-      credentialPeriod,
-      timezone: credentialPeriod ? timezone : undefined
-    },
-    authConfig,
-    credential
-  };
-}
-
-function patchDependenceInfo(boot: any, version: string): boolean {
-  const list = Array.isArray(boot.dependenceInfo) ? boot.dependenceInfo : [];
-  boot.dependenceInfo = list;
-  const existing = list.find((item: any) => String(item?.modName || '').toLowerCase() === 'maplebirch');
-
-  if (existing) {
-    if (!existing.version) existing.version = version;
+  // 由 ModLoader 在 earlyload 求值，返回的 Promise 让它等待框架完成加载。
+  private static loader(name: string, chunks: string[], prompt: AuthConfig['prompt'], { salt, iv, iterations }: { salt: string; iv: string; iterations: number }, password?: string) {
+    return `(async () => {
+  const modName = ${JSON.stringify(name)};
+  const chunks = ${JSON.stringify(chunks)};
+  const password = ${JSON.stringify(password)};
+  const utils = window.modUtils;
+  const addon = utils.getAddonPluginManager().getAddonPlugin('maplebirch', 'maplebirchAddon');
+  if (!addon?.loadCrypt) {
+    console.warn('[maplebirch]', modName, '需要启用 CredentialVault');
     return false;
   }
-
-  list.push({
-    modName: 'maplebirch',
-    version
+  const zip = utils.getModLoader().getModZip(modName).zip;
+  const bytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  return addon.loadCrypt({
+    modName, password,
+    prompt: ${JSON.stringify(prompt)},
+    cache: password ? undefined : { subject: 'maplebirch-encrypted:' + modName, key: 'payload' },
+    async decrypt(secret) {
+      const parts = await Promise.all(chunks.map(path => zip.file(path).async('uint8array')));
+      const cipher = await new Blob(parts).arrayBuffer();
+      const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: bytes('${salt}'), iterations: ${iterations}, hash: 'SHA-256' },
+        material, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+      );
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes('${iv}') }, key, cipher);
+      const end = 4 + new DataView(plain).getUint32(0, true);
+      const auth = JSON.parse(new TextDecoder().decode(new Uint8Array(plain, 4, end - 4)));
+      return { auth, data: new Uint8Array(plain, end) };
+    }
   });
-
-  return true;
-}
-
-function buildInjectScript(modName: string, injectFile: string, payload: EncryptedPayload, chunks: string[], prompt: LoaderPrompt, embeddedPassword?: string): string {
-  const source = createReadableInjectSource(modName, payload, chunks, prompt, embeddedPassword).trim();
-
-  const key = `dol-mod-protection-tools:${modName}:${injectFile}`;
-  const encoded = xorBase64(source, key);
-  return `(()=>{const d=${JSON.stringify(encoded)},k=new TextEncoder().encode(${JSON.stringify(key)}),b=Uint8Array.from(atob(d),c=>c.charCodeAt(0));for(let i=0;i<b.length;i++)b[i]^=k[i%k.length];return new Function("return "+new TextDecoder().decode(b))()})();`;
-}
-
-function createReadableInjectSource(modName: string, payload: EncryptedPayload, chunks: string[], prompt: LoaderPrompt, embeddedPassword?: string): string {
-  return `
-    (async () => {
-      const modName = ${JSON.stringify(modName)};
-      const chunks = ${JSON.stringify(chunks)};
-      const prompt = ${JSON.stringify(prompt)};
-      const embeddedPassword = ${JSON.stringify(embeddedPassword)};
-      const cache = embeddedPassword ? undefined : { subject: "maplebirch-encrypted:" + modName, key: "payload" };
-      const salt = ${JSON.stringify(encodeBase64(payload.salt))};
-      const iv = ${JSON.stringify(encodeBase64(payload.iv))};
-      const iterations = ${payload.iterations};
-      const modUtils = window.modUtils;
-
-      async function fail(reason, error) {
-        console.warn("[maplebirch crypt]", modName, reason, error || "");
-        return false;
-      }
-
-      try {
-        if (!modUtils) return await fail("modUtils not found");
-        const pluginManager = modUtils.getAddonPluginManager?.();
-        const addon = pluginManager?.getAddonPlugin?.(
-          "maplebirch",
-          "maplebirchAddon"
-        );
-        const loadCrypt = addon?.loadCrypt?.bind(addon);
-
-        if (!loadCrypt) {
-          return await fail("maplebirchAddon.loadCrypt not found", {
-            hasPluginManager: Boolean(pluginManager),
-            hasAddon: Boolean(addon)
-          });
-        }
-
-        const modLoader = modUtils.getModLoader?.();
-        const modZip = modLoader?.getModZip?.(modName);
-        if (!modZip?.zip) return await fail("shell mod zip not found");
-
-        const b64 = value => Uint8Array.from(atob(value), char => char.charCodeAt(0));
-        const concat = parts => {
-          const total = parts.reduce(
-            (sum, part) => sum + part.length,
-            0
-          );
-
-          const out = new Uint8Array(total);
-          let offset = 0;
-          for (const part of parts) {
-            out.set(part, offset);
-            offset += part.length;
-          }
-          return out;
-        };
-        const derive = async password => {
-          const keyMaterial = await crypto.subtle.importKey(
-            "raw",
-            new TextEncoder().encode(password),
-            "PBKDF2",
-            false,
-            ["deriveKey"]
-          );
-          return await crypto.subtle.deriveKey(
-            {
-              name: "PBKDF2",
-              salt: b64(salt),
-              iterations,
-              hash: "SHA-256"
-            },
-            keyMaterial,
-            {
-              name: "AES-GCM",
-              length: 256
-            },
-            false,
-            ["decrypt"]
-          );
-        };
-        const readChunk = async file => {
-          const entry = modZip.zip.file?.(file);
-          if (!entry) throw new Error("missing encrypted chunk: " + file);
-          return await entry.async("uint8array");
-        };
-        const openPayload = async password => {
-          const cipher = concat(await Promise.all(chunks.map(readChunk)));
-
-          const plain = new Uint8Array(
-            await crypto.subtle.decrypt(
-              {
-                name: "AES-GCM",
-                iv: b64(iv)
-              },
-              await derive(password),
-              cipher
-            )
-          );
-
-          const view = new DataView(
-            plain.buffer,
-            plain.byteOffset,
-            plain.byteLength
-          );
-
-          const headerLength = view.getUint32(0, true);
-          const headerStart = 4;
-          const headerEnd = headerStart + headerLength;
-
-          const auth = JSON.parse(
-            new TextDecoder().decode(
-              plain.subarray(headerStart, headerEnd)
-            )
-          );
-
-          return {
-            auth,
-            zip: plain.subarray(headerEnd)
-          };
-        };
-
-        return await loadCrypt({
-          modName,
-          cache,
-          prompt,
-          password: embeddedPassword,
-          decrypt: async password => {
-            const opened = await openPayload(password);
-            return {
-              auth: opened.auth,
-              data: opened.zip
-            };
-          }
-        });
-      } catch (error) {
-        return await fail("unexpected error", error);
-      }
-    })();
-  `;
-}
-
-async function encryptProtectedPayload(auth: AuthConfig, zipBuffer: Buffer, password: string): Promise<EncryptedPayload> {
-  const iterations = 210000;
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const header = new TextEncoder().encode(JSON.stringify(auth));
-  const plain = new Uint8Array(4 + header.length + zipBuffer.length);
-  new DataView(plain.buffer).setUint32(0, header.length, true);
-  plain.set(header, 4);
-  plain.set(zipBuffer, 4 + header.length);
-  const keyMaterial = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-  const key = await crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt,
-      iterations,
-      hash: 'SHA-256'
-    },
-    keyMaterial,
-    {
-      name: 'AES-GCM',
-      length: 256
-    },
-    false,
-    ['encrypt']
-  );
-  const ciphertext = Buffer.from(
-    await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv
-      },
-      key,
-      plain
-    )
-  );
-  return {
-    salt,
-    iv,
-    iterations,
-    ciphertext
-  };
-}
-
-function splitBuffer(buffer: Buffer, chunkSize: number): Buffer[] {
-  const chunks: Buffer[] = [];
-  for (let offset = 0; offset < buffer.length; offset += chunkSize) chunks.push(buffer.subarray(offset, Math.min(buffer.length, offset + chunkSize)));
-  return chunks;
-}
-
-function createShellBoot(sourceBoot: any, modName: string, loaderFile: string, chunks: string[], version: string) {
-  const boot: any = {
-    name: modName,
-    version: sourceBoot.version,
-    nickName: sourceBoot.nickName,
-    alias: sourceBoot.alias,
-    styleFileList: [],
-    scriptFileList: [],
-    tweeFileList: [],
-    imgFileList: [],
-    additionFile: [],
-    scriptFileList_earlyload: [loaderFile],
-    additionBinaryFile: chunks,
-    dependenceInfo: Array.isArray(sourceBoot.dependenceInfo) ? [...sourceBoot.dependenceInfo] : []
-  };
-  patchDependenceInfo(boot, version);
-  for (const key of Object.keys(boot)) if (boot[key] === undefined) delete boot[key];
-  return boot;
-}
-
-function safeFileName(value: string): string {
-  return (
-    [...value]
-      .map(char => (/[<>:"/\\|?*]/.test(char) || char.charCodeAt(0) < 32 ? '_' : char))
-      .join('')
-      .replace(/\s+/g, '_')
-      .replace(/^_+|_+$/g, '') || 'payload'
-  );
-}
-
-function encodeBase64(value: Uint8Array): string {
-  return Buffer.from(value).toString('base64');
-}
-
-function xorBase64(value: string, key: string): string {
-  const bytes = new TextEncoder().encode(value);
-  const keyBytes = new TextEncoder().encode(key);
-  for (let i = 0; i < bytes.length; i++) bytes[i] ^= keyBytes[i % keyBytes.length];
-  return Buffer.from(bytes).toString('base64');
+})();`;
+  }
 }

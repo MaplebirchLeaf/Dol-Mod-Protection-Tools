@@ -1,4 +1,10 @@
-# .gitignore
 node_modules/
 release/
 dist/
+keys.json
+*.keys.json
+credential.txt
+*.credential.txt
+*.modpack
+*.injected.zip
+*.inject-report.json
