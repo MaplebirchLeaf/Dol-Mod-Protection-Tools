@@ -69,7 +69,6 @@ export class Tools {
     }
   }
 
-  // 先检查整批路径，避免打包完成后才发现密钥会覆盖旧文件。
   private add(path: string, value: string | Buffer | object) {
     const full = resolve(path);
     if (this.paths.has(full)) throw new Error(`输入或输出路径重复 · ${path}`);

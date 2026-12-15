@@ -141,7 +141,6 @@ export class Protection {
     return { salt: encodeBase64(salt), iv: encodeBase64(iv), iterations, data };
   }
 
-  // 由 ModLoader 在 earlyload 求值，返回的 Promise 让它等待框架完成加载。
   private static loader(name: string, chunks: string[], prompt: AuthConfig['prompt'], { salt, iv, iterations }: { salt: string; iv: string; iterations: number }, password?: string) {
     return `(async () => {
   const modName = ${JSON.stringify(name)};

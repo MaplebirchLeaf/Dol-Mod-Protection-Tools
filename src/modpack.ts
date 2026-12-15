@@ -13,7 +13,6 @@ interface FileTree {
   [name: string]: FileTree | true;
 }
 
-// ModLoader 的元数据和文件树只用到 BSON 文档、字符串、布尔值和 int32。
 class Bson {
   static encode(document: object): Buffer {
     const parts: Buffer[] = [];
@@ -61,7 +60,6 @@ export class ModPack {
     return zip.toBuffer();
   }
 
-  // 文件块相对数据区起点编号，空文件也占一块。先算偏移，再一次分配整个包。
   build(): Buffer {
     const files = new Map<number, Buffer>();
     let blocks = 0;
@@ -87,7 +85,6 @@ export class ModPack {
     const fileTreeBlock = append(Bson.encode(tree));
     const meta = Bson.encode({ magicNumber: MAGIC.toString('base64url'), name: this.name, protocolVersion: 1, blockSize: BLOCK, bootJsonFile, fileTreeBlock, fileMeta });
 
-    // 前两块分别存标识和三个绝对地址，末尾 8 字节为小端 xxHash64。
     const start = 2 * BLOCK;
     const dataStart = start + Math.ceil(meta.length / BLOCK) * BLOCK;
     const output = Buffer.alloc(dataStart + blocks * BLOCK + 8);
